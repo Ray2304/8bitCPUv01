@@ -1,4 +1,3 @@
 LDI  R1, 10
 LDI  R2, 3
 ADD  R3, R2, R1
-MOV  R3, R1

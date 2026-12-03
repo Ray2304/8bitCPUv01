@@ -1,176 +1,217 @@
-import argparse
-import re
-import sys
-from pathlib import Path
+# Instruction info
 
-OPCODES = {
-    "ADD":  0b000,
-    "SUB":  0b001,
-    "NOT":  0b010,
-    "AND":  0b011,
-    "OR":   0b100,
-    "XOR":  0b101,
-    "LDI":  0b110,
-    "ADDI": 0b111,
+operand_counts = {
+    'ADD': 3,
+    'SUB': 3,
+    'NOT': 2,
+    'AND': 3,
+    'OR': 3,
+    'XOR': 3,
+    'LDI': 2,
+    'ADDI': 3
 }
 
-REGISTER_RE = re.compile(r"^[Rr]([0-3])$")
-NUMBER_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)$")
+register_counts = {
+    'ADD': 3,
+    'SUB': 3,
+    'NOT': 2,
+    'AND': 3,
+    'OR': 3,
+    'XOR': 3,
+    'LDI': 1,
+    'ADDI': 2
+}
+
+opcodes = {
+    'ADD':  0b000,
+    'SUB':  0b001,
+    'NOT':  0b010,
+    'AND':  0b011,
+    'OR':   0b100,
+    'XOR':  0b101,
+    'LDI':  0b110,
+    'ADDI': 0b111
+}
 
 
-class AssemblyError(Exception):
-    pass
+# Register Parser
+
+def parse_register(token):
+    token = token.strip().upper()
+
+    if len(token) != 2 or token[0] != 'R' or token[1] not in '0123':
+        raise ValueError("Invalid register: " + token)
+
+    return int(token[1])
 
 
-def parse_register(token, line_number):
-    match = REGISTER_RE.fullmatch(token.strip())
-    if not match:
-        raise AssemblyError(
-            f"line {line_number}: expected a register R0-R3, got {token!r}"
-        )
-    return int(match.group(1))
+# Immediate Parser
+
+def parse_immediate(token):
+    number = int(token)
+
+    if number < 0 or number > 255:
+        raise ValueError("Immediate value must be between 0 and 255")
+
+    return number
+
+# Line Parser
+
+def line_parser(line):
+    separated = line.split(None, 1)
+
+    operator = separated[0]
+    registerlist = separated[1].split(',')
+
+    register = []
+
+    for x in registerlist:
+        register.append(x.strip())
+
+    return operator, register
 
 
-def parse_immediate(token, line_number):
-    token = token.strip()
-    if not NUMBER_RE.fullmatch(token):
-        raise AssemblyError(
-            f"line {line_number}: invalid immediate {token!r}; "
-            "use decimal, 0x... hex, or 0b... binary"
-        )
-    value = int(token, 0) if token.lower().startswith(("0x", "0b")) else int(token)
-    if not 0 <= value <= 255:
-        raise AssemblyError(
-            f"line {line_number}: immediate must be between 0 and 255, got {value}"
-        )
-    return value
+# Instruction Validator
+
+def validate_instruction(operator, operands):
+
+    if operator not in operand_counts:
+        raise ValueError("Unknown instruction: " + operator)
+
+    elif operand_counts[operator] == len(operands):
+        return True
+
+    else:
+        return False
 
 
-def split_operands(text, line_number):
-    if not text.strip():
-        return []
-    return [part.strip() for part in text.split(",")]
+# Operand Validator
+
+def validate_operands(operator, operands):
+
+    for x in operands[:register_counts[operator]]:
+        parse_register(x)
+
+    for x in operands[register_counts[operator]:]:
+        parse_immediate(x)
+
+    return True
 
 
-def encode_instruction(mnemonic, operands, line_number):
-    mnemonic = mnemonic.upper()
+# R-type encoder
 
-    if mnemonic not in OPCODES:
-        raise AssemblyError(f"line {line_number}: unknown instruction {mnemonic!r}")
+def encode_r_type(opcode, rd, rs1, rs2):
 
-    opcode = OPCODES[mnemonic]
+    instruction = (opcode << 13) | (rd << 11) | (rs1 << 9) | (rs2 << 7)
 
-    if mnemonic in {"ADD", "SUB", "AND", "OR", "XOR"}:
-        if len(operands) != 3:
-            raise AssemblyError(
-                f"line {line_number}: {mnemonic} needs 3 operands: "
-                f"{mnemonic} Rd, Rs1, Rs2"
-            )
-        rd = parse_register(operands[0], line_number)
-        rs1 = parse_register(operands[1], line_number)
-        rs2 = parse_register(operands[2], line_number)
-        return (opcode << 13) | (rd << 11) | (rs1 << 9) | (rs2 << 7)
-
-    if mnemonic == "NOT":
-        if len(operands) != 2:
-            raise AssemblyError(
-                f"line {line_number}: NOT needs 2 operands: NOT Rd, Rs1"
-            )
-        rd = parse_register(operands[0], line_number)
-        rs1 = parse_register(operands[1], line_number)
-        # RS2 and the seven reserved low bits are encoded as zero.
-        return (opcode << 13) | (rd << 11) | (rs1 << 9)
-
-    if mnemonic == "LDI":
-        if len(operands) != 2:
-            raise AssemblyError(
-                f"line {line_number}: LDI needs 2 operands: LDI Rd, immediate"
-            )
-        rd = parse_register(operands[0], line_number)
-        immediate = parse_immediate(operands[1], line_number)
-        # Unused RS1 field and unused bit 8 are all zero.
-        return (opcode << 13) | (rd << 11) | immediate
-
-    if mnemonic == "ADDI":
-        if len(operands) != 3:
-            raise AssemblyError(
-                f"line {line_number}: ADDI needs 3 operands: ADDI Rd, Rs1, immediate"
-            )
-        rd = parse_register(operands[0], line_number)
-        rs1 = parse_register(operands[1], line_number)
-        immediate = parse_immediate(operands[2], line_number)
-        # Unused bit 8 is zero.
-        return (opcode << 13) | (rd << 11) | (rs1 << 9) | immediate
-
-    raise AssertionError("unreachable")
+    return instruction
 
 
-def assemble(source_text):
-    words = []
-    source_lines = []
+# LDI encoder
 
-    for line_number, original_line in enumerate(source_text.splitlines(), start=1):
-        # Support both # and ; comments.
-        line = re.split(r"[#;]", original_line, maxsplit=1)[0].strip()
+def encode_ldi(opcode, rd, immediate):
+
+    instruction = (opcode << 13) | (rd << 11) | immediate
+
+    return instruction
+
+
+# ADDI encoder
+
+def encode_addi(opcode, rd, rs1, immediate):
+
+    instruction = (opcode << 13) | (rd << 11) | (rs1 << 9) | immediate
+
+    return instruction
+
+
+# Main instruction encoder
+
+def encode_instruction(operator, operands):
+
+    if operator in ['ADD', 'SUB', 'AND', 'OR', 'XOR']:
+
+        rd = parse_register(operands[0])
+        rs1 = parse_register(operands[1])
+        rs2 = parse_register(operands[2])
+
+        return encode_r_type(opcodes[operator], rd, rs1, rs2)
+
+    elif operator == 'NOT':
+
+        rd = parse_register(operands[0])
+        rs1 = parse_register(operands[1])
+
+        return encode_r_type(opcodes[operator], rd, rs1, 0)
+
+    elif operator == 'LDI':
+
+        rd = parse_register(operands[0])
+        immediate = parse_immediate(operands[1])
+
+        return encode_ldi(opcodes[operator], rd, immediate)
+
+    elif operator == 'ADDI':
+
+        rd = parse_register(operands[0])
+        rs1 = parse_register(operands[1])
+        immediate = parse_immediate(operands[2])
+
+        return encode_addi(opcodes[operator], rd, rs1, immediate)
+
+
+# single-line assembler
+
+def assemble_line(line):
+
+    operator, operands = line_parser(line)
+
+    if not validate_instruction(operator, operands):
+        raise ValueError("Incorrect number of operands")
+
+    validate_operands(operator, operands)
+
+    instruction = encode_instruction(operator, operands)
+
+    return format(instruction, '04X')
+
+
+# muti-line assembler
+
+def assemble_program(lines):
+
+    machine_code = []
+
+    for line in lines:
+
+        line = line.split(';')[0].strip()
+
         if not line:
             continue
 
-        pieces = line.split(None, 1)
-        mnemonic = pieces[0]
-        operand_text = pieces[1] if len(pieces) == 2 else ""
-        operands = split_operands(operand_text, line_number)
+        instruction = assemble_line(line)
+        machine_code.append(instruction)
 
-        # MOV Rd, Rs is a pseudo-instruction:
-        # ADD Rd, Rs, R0 (assuming R0 is kept at zero).
-        if mnemonic.upper() == "MOV":
-            if len(operands) != 2:
-                raise AssemblyError(
-                    f"line {line_number}: MOV needs 2 operands: MOV Rd, Rs"
-                )
-            operands = [operands[0], operands[1], "R0"]
-            word = encode_instruction("ADD", operands, line_number)
-        else:
-            word = encode_instruction(mnemonic, operands, line_number)
-
-        words.append(word)
-        source_lines.append((line_number, original_line.strip(), word))
-
-    return words, source_lines
+    return machine_code
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Assemble the custom 8-bit CPU instruction set into a Logisim hex file."
-    )
-    parser.add_argument("input", type=Path, help="assembly source file (.asm)")
-    parser.add_argument(
-        "-o", "--output", type=Path,
-        help="output hex file (default: input filename with .hex extension)"
-    )
-    args = parser.parse_args()
+# file assembler
 
-    output_path = args.output or args.input.with_suffix(".hex")
+def assemble_file(source_filename, output_filename):
 
-    try:
-        source = args.input.read_text(encoding="utf-8")
-        words, listing = assemble(source)
-    except (OSError, AssemblyError) as exc:
-        print(f"Assembler error: {exc}", file=sys.stderr)
-        return 1
+    with open(source_filename, 'r') as file:
+        lines = file.readlines()
 
-    # Logisim v2.0 raw: one 16-bit hexadecimal word per line.
-    with output_path.open("w", encoding="ascii", newline="\n") as output:
-        output.write("v2.0 raw\n")
-        for word in words:
-            output.write(f"{word:04X}\n")
+    machine_code = assemble_program(lines)
 
-    print(f"Assembled {len(words)} instruction(s) -> {output_path}")
-    if listing:
-        print("\nAddress  Machine code  Source")
-        for address, (line_number, source_line, word) in enumerate(listing):
-            print(f"{address:04X}     {word:04X}         {source_line}")
-    return 0
+    with open(output_filename, 'w') as file:
 
+        for instruction in machine_code:
+            file.write(instruction + '\n')
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return machine_code
+
+result = assemble_file('program.asm', 'program.hex')
+
+print("Assembly successful!")
+print(result)
